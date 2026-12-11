@@ -11,13 +11,10 @@
   "dependencies": {
     "canvas-confetti": "^1.9.3",
     "clsx": "^2.1.1",
-    "cors": "^2.8.5",
-    "express": "^4.19.2",
     "firebase": "^12.18.0",
     "lucide-react": "^0.395.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "socket.io-client": "^4.7.5",
     "tailwind-merge": "^2.3.0",
     "tesseract.js": "^7.0.0",
     "xlsx": "^0.18.5"

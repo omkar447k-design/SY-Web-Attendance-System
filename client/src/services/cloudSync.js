@@ -1,148 +1,108 @@
 import { db } from './firebase.js';
-import { 
-  collection, 
-  doc, 
-  setDoc, 
-  getDoc, 
-  getDocs, 
-  deleteDoc, 
-  onSnapshot, 
-  query, 
-  orderBy, 
-  limit 
+import {
+  collection,
+  doc,
+  setDoc,
+  getDoc,
+  getDocs,
+  deleteDoc,
+  deleteField,
+  runTransaction,
+  onSnapshot,
+  query,
+  where,
+  orderBy,
+  limit,
+  writeBatch
 } from 'firebase/firestore';
 
-const LOCAL_STORAGE_KEY = 'sy_firestore_cache_v2';
+// V3 cache never stores HOD passwords/hashes, security docs, or bulk base64 ID photos
+const LOCAL_STORAGE_KEY = 'sy_firestore_cache_v3';
+
 let memoryCache = {
   students: [],
   sessions: [],
   logs: [],
-  hodAccounts: {},
   teachers: []
 };
 
-// Initialize cache from localStorage, preserving hodAccounts & teachers from older versions
+// Strip large base64 ID card photos before saving to browser localStorage (~5MB cap)
+function sanitizeStudentsForStorage(list) {
+  if (!Array.isArray(list)) return [];
+  return list.map(({ idCardPhoto, ...rest }) => rest);
+}
+
 try {
-  const local = localStorage.getItem(LOCAL_STORAGE_KEY);
-  if (local) {
-    memoryCache = { ...memoryCache, ...JSON.parse(local) };
-  } else {
-    // Purge older cache keys to ensure clean student state while preserving HOD
-    const olderKeys = ['sy_firestore_cache_v1', 'sy_cloud_cache_v12', 'sy_cloud_cache_v11', 'sy_cloud_cache_v10'];
-    for (const key of olderKeys) {
-      try {
-        const oldVal = localStorage.getItem(key);
-        if (oldVal) {
-          const parsed = JSON.parse(oldVal);
-          if (parsed.hodAccounts && Object.keys(parsed.hodAccounts).length > 0) {
-            memoryCache.hodAccounts = { ...memoryCache.hodAccounts, ...parsed.hodAccounts };
-          }
-          if (Array.isArray(parsed.teachers) && parsed.teachers.length > 0) {
-            memoryCache.teachers = parsed.teachers;
-          }
-          localStorage.removeItem(key);
-        }
-      } catch (e) {}
+  if (typeof localStorage !== 'undefined') {
+    const local = localStorage.getItem(LOCAL_STORAGE_KEY);
+    if (local) {
+      const parsed = JSON.parse(local);
+      memoryCache = {
+        students: Array.isArray(parsed.students) ? parsed.students : [],
+        sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+        logs: Array.isArray(parsed.logs) ? parsed.logs : [],
+        teachers: Array.isArray(parsed.teachers) ? parsed.teachers : []
+      };
+    } else {
+      // Purge all legacy caches that may contain plaintext passwords or stale student records
+      const legacyKeys = [
+        'sy_firestore_cache_v2',
+        'sy_firestore_cache_v1',
+        'sy_cloud_cache_v12',
+        'sy_cloud_cache_v11',
+        'sy_cloud_cache_v10',
+        'sy_perm_students',
+        'sy_deleted_students_v9',
+        'sy_deleted_sessions_v9',
+        'sy_deleted_teachers_v9'
+      ];
+      legacyKeys.forEach(k => {
+        try { localStorage.removeItem(k); } catch (e) {}
+      });
     }
-    // Also clean out old device vault / session token if present
-    localStorage.removeItem('sy_hardware_device_vault');
   }
 } catch (e) {}
 
 function persistLocalState(state) {
   memoryCache = state;
   try {
-    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(state));
-  } catch (e) {}
-}
-
-// ==========================================
-// REAL-TIME FIRESTORE LIVE SYNC LISTENERS
-// ==========================================
-let isListenersInitialized = false;
-
-function initRealtimeListeners() {
-  if (isListenersInitialized || typeof window === 'undefined') return;
-  isListenersInitialized = true;
-
-  try {
-    // 1. Live Students Listener
-    onSnapshot(collection(db, 'students'), (snapshot) => {
-      const liveStudents = [];
-      snapshot.forEach(docSnap => {
-        if (docSnap.exists()) {
-          liveStudents.push({ id: docSnap.id, ...docSnap.data() });
-        }
-      });
-      memoryCache.students = liveStudents;
-      persistLocalState(memoryCache);
-    }, (err) => {
-      console.warn('Firestore students listener fallback:', err.message);
-    });
-
-    // 2. Live Sessions Listener
-    onSnapshot(query(collection(db, 'sessions'), orderBy('startTime', 'desc'), limit(50)), (snapshot) => {
-      const liveSessions = [];
-      snapshot.forEach(docSnap => {
-        if (docSnap.exists()) {
-          liveSessions.push({ id: docSnap.id, ...docSnap.data() });
-        }
-      });
-      memoryCache.sessions = liveSessions;
-      persistLocalState(memoryCache);
-    }, (err) => {
-      console.warn('Firestore sessions listener fallback:', err.message);
-    });
-
-    // 3. Live Teachers Listener
-    onSnapshot(collection(db, 'teachers'), (snapshot) => {
-      const liveTeachers = [];
-      snapshot.forEach(docSnap => {
-        if (docSnap.exists()) {
-          liveTeachers.push({ id: docSnap.id, ...docSnap.data() });
-        }
-      });
-      memoryCache.teachers = liveTeachers;
-      persistLocalState(memoryCache);
-    }, (err) => {
-      console.warn('Firestore teachers listener fallback:', err.message);
-    });
-
-    // 4. Live HOD Accounts Listener
-    onSnapshot(collection(db, 'hodAccounts'), (snapshot) => {
-      const hodMap = {};
-      snapshot.forEach(docSnap => {
-        if (docSnap.exists()) {
-          hodMap[docSnap.id] = docSnap.data();
-        }
-      });
-      memoryCache.hodAccounts = hodMap;
-      persistLocalState(memoryCache);
-    }, (err) => {
-      console.warn('Firestore hod listener fallback:', err.message);
-    });
-
-    // 5. Live Logs Listener
-    onSnapshot(query(collection(db, 'logs'), orderBy('timestamp', 'desc'), limit(200)), (snapshot) => {
-      const liveLogs = [];
-      snapshot.forEach(docSnap => {
-        if (docSnap.exists()) {
-          liveLogs.push({ id: docSnap.id, ...docSnap.data() });
-        }
-      });
-      memoryCache.logs = liveLogs;
-      persistLocalState(memoryCache);
-    }, (err) => {
-      console.warn('Firestore logs listener fallback:', err.message);
-    });
-
-  } catch (err) {
-    console.warn('Firestore real-time listeners initialization error:', err);
+    if (typeof localStorage !== 'undefined') {
+      const safeToStore = {
+        students: sanitizeStudentsForStorage(state.students),
+        sessions: (state.sessions || []).slice(0, 30),
+        logs: (state.logs || []).slice(0, 100).map(({ idCardPhoto, ...rest }) => rest),
+        teachers: state.teachers || []
+      };
+      localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(safeToStore));
+    }
+  } catch (e) {
+    // Ignore QuotaExceededError safely without breaking app flow
   }
 }
 
-// Start listeners immediately
-initRealtimeListeners();
+export function isPermissionError(err) {
+  const code = String(err?.code || '').toLowerCase();
+  const msg = String(err?.message || '').toLowerCase();
+  return code.includes('permission-denied') || msg.includes('missing or insufficient permissions');
+}
+
+function formatCloudError(err, fallbackMsg) {
+  if (isPermissionError(err)) {
+    return new Error(
+      '🔒 Database access denied by Firebase Firestore Rules. Update your Firestore Security Rules in Firebase Console (attendance-portal-5f2a0) to enable cloud sync.'
+    );
+  }
+  return new Error(err?.message || fallbackMsg);
+}
+
+function sanitizeRateScope(scope) {
+  return String(scope || 'default').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100);
+}
+
+function buildAttendeeKey(division, rollNo) {
+  const cleanDiv = String(division || 'SY-A').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '_');
+  return `${cleanDiv}_${Number(rollNo)}`;
+}
 
 // ==========================================
 // UNIFIED CLOUDSYNC SERVICE (FIRESTORE)
@@ -150,58 +110,159 @@ initRealtimeListeners();
 export const CloudSync = {
   getInitialCache: () => memoryCache,
 
-  // 1. HOD ACCOUNTS
+  // 0. SECURITY / GATEKEEPER CONFIG (Stored hashed in Firestore, never cached in localStorage)
+  getGatekeeperConfig: async () => {
+    try {
+      const snap = await getDoc(doc(db, 'security', 'gatekeeper'));
+      if (!snap.exists()) return null;
+      return { id: snap.id, ...snap.data() };
+    } catch (err) {
+      throw formatCloudError(err, 'Unable to connect to security configuration.');
+    }
+  },
+
+  saveGatekeeperConfig: async (configData) => {
+    try {
+      await setDoc(doc(db, 'security', 'gatekeeper'), configData);
+      return configData;
+    } catch (err) {
+      throw formatCloudError(err, 'Unable to save gatekeeper security settings.');
+    }
+  },
+
+  // 0B. SHARED FIRESTORE RATE LIMIT RECORDS
+  getRateLimit: async (scope) => {
+    try {
+      const snap = await getDoc(doc(db, 'authRateLimits', sanitizeRateScope(scope)));
+      return snap.exists() ? snap.data() : null;
+    } catch (err) {
+      // Never block local rate limiting if cloud rule/offline fails
+      return null;
+    }
+  },
+
+  saveRateLimit: async (scope, entry) => {
+    try {
+      await setDoc(doc(db, 'authRateLimits', sanitizeRateScope(scope)), entry);
+    } catch (err) {
+      // Ignore quietly; local rate limit still enforces throttle
+    }
+  },
+
+  clearRateLimit: async (scope) => {
+    try {
+      await deleteDoc(doc(db, 'authRateLimits', sanitizeRateScope(scope)));
+    } catch (err) {}
+  },
+
+  // 1. HOD ACCOUNTS (Never cached into localStorage or broadcast to student devices)
   getHodAccounts: async () => {
-    initRealtimeListeners();
     try {
       const snapshot = await getDocs(collection(db, 'hodAccounts'));
       const hodMap = {};
       snapshot.forEach(docSnap => {
         if (docSnap.exists()) hodMap[docSnap.id] = docSnap.data();
       });
-      memoryCache.hodAccounts = { ...memoryCache.hodAccounts, ...hodMap };
-      persistLocalState(memoryCache);
-      return memoryCache.hodAccounts;
-    } catch (e) {
-      return memoryCache.hodAccounts || {};
+      return hodMap;
+    } catch (err) {
+      throw formatCloudError(err, 'Unable to load department administration accounts.');
+    }
+  },
+
+  getHodAccount: async (department) => {
+    const cleanDept = String(department || '').trim().toLowerCase();
+    try {
+      const snap = await getDoc(doc(db, 'hodAccounts', cleanDept));
+      return snap.exists() ? { id: snap.id, ...snap.data() } : null;
+    } catch (err) {
+      throw formatCloudError(err, 'Unable to verify HOD account.');
     }
   },
 
   saveHodAccount: async (department, accountData) => {
-    const cleanDept = String(department).toLowerCase();
-    const cleanData = {
+    const cleanDept = String(department).trim().toLowerCase();
+    const payload = {
       name: (accountData.name || '').trim(),
-      password: accountData.password,
-      configuredAt: new Date().toISOString()
+      passwordSalt: accountData.passwordSalt,
+      passwordHash: accountData.passwordHash,
+      iterations: accountData.iterations || 100000,
+      algorithm: accountData.algorithm || 'PBKDF2-SHA256',
+      configuredAt: accountData.configuredAt || new Date().toISOString(),
+      password: deleteField() // Scrub any legacy plaintext password field
     };
-    memoryCache.hodAccounts = memoryCache.hodAccounts || {};
-    memoryCache.hodAccounts[cleanDept] = cleanData;
-    persistLocalState(memoryCache);
-
     try {
-      await setDoc(doc(db, 'hodAccounts', cleanDept), cleanData, { merge: true });
-    } catch (e) {
-      console.warn('Firestore saveHodAccount error:', e.message);
+      await setDoc(doc(db, 'hodAccounts', cleanDept), payload, { merge: true });
+      return { name: payload.name, configuredAt: payload.configuredAt };
+    } catch (err) {
+      throw formatCloudError(err, 'Unable to save HOD security credentials.');
     }
-    return cleanData;
   },
 
-  // 2. STUDENTS ROSTER
+  // 2. STUDENTS ROSTER (Scoped reads + single-doc lookups to preserve Spark quota)
+  getStudentById: async (studentId) => {
+    try {
+      const snap = await getDoc(doc(db, 'students', studentId));
+      return snap.exists() ? { id: snap.id, ...snap.data() } : null;
+    } catch (err) {
+      if (isPermissionError(err)) throw formatCloudError(err);
+      return (memoryCache.students || []).find(s => s.id === studentId) || null;
+    }
+  },
+
+  findStudentByDeviceId: async (deviceId) => {
+    if (!deviceId) return null;
+    try {
+      const q = query(collection(db, 'students'), where('boundDeviceId', '==', deviceId), limit(1));
+      const snap = await getDocs(q);
+      if (snap.empty) return null;
+      const first = snap.docs[0];
+      return { id: first.id, ...first.data() };
+    } catch (err) {
+      if (isPermissionError(err)) throw formatCloudError(err);
+      return (memoryCache.students || []).find(s => s.boundDeviceId === deviceId) || null;
+    }
+  },
+
+  subscribeStudentDoc: (studentId, onUpdate, onError) => {
+    return onSnapshot(
+      doc(db, 'students', studentId),
+      (snap) => {
+        onUpdate(snap.exists() ? { id: snap.id, ...snap.data() } : null);
+      },
+      (err) => {
+        if (onError) onError(formatCloudError(err, 'Student sync error'));
+      }
+    );
+  },
+
   getStudents: async (department = null, division = null) => {
-    initRealtimeListeners();
     let list = memoryCache.students || [];
 
     try {
-      const snapshot = await getDocs(collection(db, 'students'));
+      let qRef = collection(db, 'students');
+      if (department && department !== 'all') {
+        const cleanDept = String(department).trim().toLowerCase();
+        qRef = query(collection(db, 'students'), where('department', '==', cleanDept));
+      }
+      const snapshot = await getDocs(qRef);
       const fetched = [];
       snapshot.forEach(docSnap => {
         if (docSnap.exists()) fetched.push({ id: docSnap.id, ...docSnap.data() });
       });
-      memoryCache.students = fetched;
+
+      if (!department || department === 'all') {
+        memoryCache.students = fetched;
+      } else {
+        const cleanDept = String(department).trim().toLowerCase();
+        const others = (memoryCache.students || []).filter(
+          s => String(s.department || '').toLowerCase() !== cleanDept
+        );
+        memoryCache.students = [...others, ...fetched];
+      }
       persistLocalState(memoryCache);
       list = fetched;
-    } catch (e) {
-      // Use memory cache
+    } catch (err) {
+      if (isPermissionError(err)) throw formatCloudError(err);
     }
 
     if (department && department !== 'all') {
@@ -209,8 +270,11 @@ export const CloudSync = {
       list = list.filter(s => String(s.department || '').toLowerCase() === cleanDept);
     }
     if (division && division !== 'all') {
-      const cleanDiv = String(division).toUpperCase();
-      list = list.filter(s => String(s.division || '').toUpperCase() === cleanDiv);
+      const allowedDivs = String(division)
+        .split(',')
+        .map(d => d.trim().toUpperCase())
+        .filter(Boolean);
+      list = list.filter(s => allowedDivs.includes(String(s.division || '').toUpperCase()));
     }
 
     list.sort((a, b) => Number(a.rollNo || 0) - Number(b.rollNo || 0));
@@ -231,6 +295,12 @@ export const CloudSync = {
       rollNo: canonicalRoll
     };
 
+    try {
+      await setDoc(doc(db, 'students', canonicalId), cleanStudent, { merge: true });
+    } catch (err) {
+      throw formatCloudError(err, 'Failed to save student record to database.');
+    }
+
     const idx = (memoryCache.students || []).findIndex(s => s.id === canonicalId);
     if (idx >= 0) {
       memoryCache.students[idx] = { ...memoryCache.students[idx], ...cleanStudent };
@@ -239,90 +309,224 @@ export const CloudSync = {
       memoryCache.students.push(cleanStudent);
     }
     persistLocalState(memoryCache);
-
-    try {
-      await setDoc(doc(db, 'students', canonicalId), cleanStudent, { merge: true });
-    } catch (e) {
-      console.warn('Firestore saveStudent error:', e.message);
-    }
     return cleanStudent;
   },
 
   deleteStudent: async (studentId) => {
-    memoryCache.students = (memoryCache.students || []).filter(s => s.id !== studentId && String(s.rollNo) !== String(studentId));
-    memoryCache.logs = (memoryCache.logs || []).filter(l => l.studentId !== studentId);
-    persistLocalState(memoryCache);
-
     try {
       await deleteDoc(doc(db, 'students', studentId));
-    } catch (e) {
-      console.warn('Firestore deleteStudent error:', e.message);
+      // Also permanently remove associated audit logs (including stored ID card photos)
+      const logsSnap = await getDocs(query(collection(db, 'logs'), where('studentId', '==', studentId)));
+      if (!logsSnap.empty) {
+        const batch = writeBatch(db);
+        logsSnap.forEach(d => batch.delete(d.ref));
+        await batch.commit();
+      }
+    } catch (err) {
+      throw formatCloudError(err, 'Failed to delete student record from database.');
     }
+
+    memoryCache.students = (memoryCache.students || []).filter(s => s.id !== studentId);
+    memoryCache.logs = (memoryCache.logs || []).filter(l => l.studentId !== studentId);
+    persistLocalState(memoryCache);
   },
 
   clearDepartmentStudents: async (department, division = null) => {
     const cleanDept = String(department).toLowerCase();
-    const toDelete = [];
+    const cleanDiv = division ? String(division).toUpperCase() : null;
 
-    memoryCache.students = (memoryCache.students || []).filter(s => {
-      const matchDept = String(s.department || '').toLowerCase() === cleanDept;
-      if (!matchDept) return true;
-      if (division) {
-        const matchDiv = String(s.division || '').toUpperCase() === String(division).toUpperCase();
-        if (matchDiv) toDelete.push(s.id);
-        return !matchDiv;
+    try {
+      const studSnap = await getDocs(query(collection(db, 'students'), where('department', '==', cleanDept)));
+      const docsToDelete = [];
+      const deletedIds = new Set();
+
+      studSnap.forEach(d => {
+        const data = d.data();
+        if (!cleanDiv || String(data.division || '').toUpperCase() === cleanDiv) {
+          docsToDelete.push(d.ref);
+          deletedIds.add(d.id);
+        }
+      });
+
+      // Also delete student-specific registration/login/attendance logs for that scope
+      const logsSnap = await getDocs(query(collection(db, 'logs'), where('department', '==', cleanDept)));
+      logsSnap.forEach(d => {
+        const data = d.data();
+        if (!cleanDiv || String(data.division || '').toUpperCase() === cleanDiv) {
+          docsToDelete.push(d.ref);
+        }
+      });
+
+      // Commit in Firestore batches of 450
+      for (let i = 0; i < docsToDelete.length; i += 450) {
+        const batch = writeBatch(db);
+        docsToDelete.slice(i, i + 450).forEach(ref => batch.delete(ref));
+        await batch.commit();
       }
-      toDelete.push(s.id);
-      return false;
-    });
-    persistLocalState(memoryCache);
 
-    // Delete from Firestore
-    for (const sId of toDelete) {
-      try {
-        await deleteDoc(doc(db, 'students', sId));
-      } catch (e) {}
+      memoryCache.students = (memoryCache.students || []).filter(s => !deletedIds.has(s.id));
+      memoryCache.logs = (memoryCache.logs || []).filter(l => !deletedIds.has(l.studentId));
+      persistLocalState(memoryCache);
+    } catch (err) {
+      throw formatCloudError(err, 'Failed to clear division student records.');
     }
   },
 
   resetDevice: async (studentId) => {
-    memoryCache.students = (memoryCache.students || []).map(s => {
-      if (s.id === studentId || String(s.rollNo) === String(studentId)) {
-        return { ...s, boundDeviceId: null, boundAt: null, activeSessionToken: null };
-      }
-      return s;
-    });
-    persistLocalState(memoryCache);
-
     try {
-      const target = (memoryCache.students || []).find(s => s.id === studentId || String(s.rollNo) === String(studentId));
-      if (target) {
-        await setDoc(doc(db, 'students', target.id), {
+      await setDoc(
+        doc(db, 'students', studentId),
+        {
           boundDeviceId: null,
           boundAt: null,
           activeSessionToken: null
-        }, { merge: true });
-      }
-    } catch (e) {
-      console.warn('Firestore resetDevice error:', e.message);
+        },
+        { merge: true }
+      );
+    } catch (err) {
+      throw formatCloudError(err, 'Failed to reset student hardware binding.');
+    }
+
+    memoryCache.students = (memoryCache.students || []).map(s =>
+      s.id === studentId ? { ...s, boundDeviceId: null, boundAt: null, activeSessionToken: null } : s
+    );
+    persistLocalState(memoryCache);
+  },
+
+  // 3. CONDUCTED LECTURE SESSIONS & CONCURRENT-SAFE ATTENDEES SUBCOLLECTION
+  getSessionById: async (sessionId) => {
+    try {
+      const snap = await getDoc(doc(db, 'sessions', sessionId));
+      return snap.exists() ? { id: snap.id, ...snap.data() } : null;
+    } catch (err) {
+      if (isPermissionError(err)) throw formatCloudError(err);
+      return (memoryCache.sessions || []).find(s => s.id === sessionId) || null;
     }
   },
 
-  // 3. CONDUCTED LECTURE SESSIONS
+  getSessionAttendees: async (sessionId) => {
+    try {
+      const snap = await getDocs(collection(db, 'sessions', sessionId, 'attendees'));
+      const subList = [];
+      snap.forEach(d => {
+        if (d.exists()) subList.push({ id: d.id, ...d.data() });
+      });
+      subList.sort((a, b) => Number(a.rollNo || 0) - Number(b.rollNo || 0));
+      return subList;
+    } catch (err) {
+      if (isPermissionError(err)) throw formatCloudError(err);
+      return [];
+    }
+  },
+
+  // Concurrent-safe transaction on individual attendee doc (no contention across 120 students!)
+  recordSessionAttendee: async (sessionId, attendeeRecord) => {
+    const key = buildAttendeeKey(attendeeRecord.division, attendeeRecord.rollNo);
+    const ref = doc(db, 'sessions', sessionId, 'attendees', key);
+    const payload = { ...attendeeRecord, id: key };
+
+    try {
+      const alreadyExists = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(ref);
+        if (snap.exists()) return true;
+        tx.set(ref, payload);
+        return false;
+      });
+      return { alreadyExists, attendee: payload };
+    } catch (err) {
+      throw formatCloudError(err, 'Failed to record attendance in database.');
+    }
+  },
+
+  subscribeActiveSessionsForDept: (department, onUpdate, onError) => {
+    const cleanDept = String(department || 'entc').toLowerCase();
+    // Single-field query avoids composite index requirements
+    const q = query(collection(db, 'sessions'), where('status', '==', 'active'));
+    return onSnapshot(
+      q,
+      (snap) => {
+        const activeList = [];
+        snap.forEach(d => {
+          if (d.exists()) {
+            const data = { id: d.id, ...d.data() };
+            if (String(data.department || '').toLowerCase() === cleanDept) {
+              activeList.push(data);
+            }
+          }
+        });
+        activeList.sort((a, b) => new Date(b.startTime || 0) - new Date(a.startTime || 0));
+        onUpdate(activeList);
+      },
+      (err) => {
+        if (onError) onError(formatCloudError(err, 'Live session subscription error'));
+      }
+    );
+  },
+
+  subscribeTeacherSession: (sessionId, onSessionUpdate, onAttendeesUpdate, onError) => {
+    const unsubDoc = onSnapshot(
+      doc(db, 'sessions', sessionId),
+      (snap) => {
+        onSessionUpdate(snap.exists() ? { id: snap.id, ...snap.data() } : null);
+      },
+      (err) => {
+        if (onError) onError(formatCloudError(err, 'Session live sync error'));
+      }
+    );
+
+    const unsubAtt = onSnapshot(
+      collection(db, 'sessions', sessionId, 'attendees'),
+      (snap) => {
+        const list = [];
+        snap.forEach(d => {
+          if (d.exists()) list.push({ id: d.id, ...d.data() });
+        });
+        list.sort((a, b) => Number(a.rollNo || 0) - Number(b.rollNo || 0));
+        onAttendeesUpdate(list);
+      },
+      (err) => {
+        if (onError) onError(formatCloudError(err, 'Attendee live feed error'));
+      }
+    );
+
+    return () => {
+      unsubDoc();
+      unsubAtt();
+    };
+  },
+
   getSessions: async (department = null) => {
-    initRealtimeListeners();
     let list = memoryCache.sessions || [];
 
     try {
-      const snapshot = await getDocs(query(collection(db, 'sessions'), orderBy('startTime', 'desc'), limit(50)));
+      let qRef;
+      if (department && department !== 'all') {
+        const cleanDept = String(department).trim().toLowerCase();
+        qRef = query(collection(db, 'sessions'), where('department', '==', cleanDept));
+      } else {
+        qRef = query(collection(db, 'sessions'), orderBy('startTime', 'desc'), limit(80));
+      }
+      const snapshot = await getDocs(qRef);
       const fetched = [];
       snapshot.forEach(docSnap => {
         if (docSnap.exists()) fetched.push({ id: docSnap.id, ...docSnap.data() });
       });
-      memoryCache.sessions = fetched;
+      fetched.sort((a, b) => new Date(b.startTime || 0) - new Date(a.startTime || 0));
+
+      if (!department || department === 'all') {
+        memoryCache.sessions = fetched;
+      } else {
+        const cleanDept = String(department).trim().toLowerCase();
+        const others = (memoryCache.sessions || []).filter(
+          s => String(s.department || '').toLowerCase() !== cleanDept
+        );
+        memoryCache.sessions = [...others, ...fetched];
+      }
       persistLocalState(memoryCache);
       list = fetched;
-    } catch (e) {}
+    } catch (err) {
+      if (isPermissionError(err)) throw formatCloudError(err);
+    }
 
     if (department && department !== 'all') {
       list = list.filter(s => String(s.department || '').toLowerCase() === String(department).toLowerCase());
@@ -333,6 +537,12 @@ export const CloudSync = {
   },
 
   saveSession: async (session) => {
+    try {
+      await setDoc(doc(db, 'sessions', session.id), session, { merge: true });
+    } catch (err) {
+      throw formatCloudError(err, 'Failed to save lecture session.');
+    }
+
     const idx = (memoryCache.sessions || []).findIndex(s => s.id === session.id);
     if (idx >= 0) {
       memoryCache.sessions[idx] = { ...memoryCache.sessions[idx], ...session };
@@ -341,41 +551,64 @@ export const CloudSync = {
       memoryCache.sessions.unshift(session);
     }
     persistLocalState(memoryCache);
-
-    try {
-      await setDoc(doc(db, 'sessions', session.id), session, { merge: true });
-    } catch (e) {
-      console.warn('Firestore saveSession error:', e.message);
-    }
     return session;
   },
 
   deleteSession: async (sessionId) => {
+    try {
+      const attSnap = await getDocs(collection(db, 'sessions', sessionId, 'attendees'));
+      if (!attSnap.empty) {
+        const docs = [];
+        attSnap.forEach(d => docs.push(d.ref));
+        for (let i = 0; i < docs.length; i += 450) {
+          const batch = writeBatch(db);
+          docs.slice(i, i + 450).forEach(ref => batch.delete(ref));
+          await batch.commit();
+        }
+      }
+      await deleteDoc(doc(db, 'sessions', sessionId));
+    } catch (err) {
+      throw formatCloudError(err, 'Failed to delete lecture session.');
+    }
+
     memoryCache.sessions = (memoryCache.sessions || []).filter(s => s.id !== sessionId);
     persistLocalState(memoryCache);
-
-    try {
-      await deleteDoc(doc(db, 'sessions', sessionId));
-    } catch (e) {
-      console.warn('Firestore deleteSession error:', e.message);
-    }
   },
 
   // 4. AUDIT LOGS
   getLogs: async (department = null) => {
-    initRealtimeListeners();
     let list = memoryCache.logs || [];
 
     try {
-      const snapshot = await getDocs(query(collection(db, 'logs'), orderBy('timestamp', 'desc'), limit(150)));
+      let qRef;
+      if (department && department !== 'all') {
+        const cleanDept = String(department).trim().toLowerCase();
+        qRef = query(collection(db, 'logs'), where('department', '==', cleanDept));
+      } else {
+        qRef = query(collection(db, 'logs'), orderBy('timestamp', 'desc'), limit(150));
+      }
+      const snapshot = await getDocs(qRef);
       const fetched = [];
       snapshot.forEach(docSnap => {
         if (docSnap.exists()) fetched.push({ id: docSnap.id, ...docSnap.data() });
       });
-      memoryCache.logs = fetched;
+      fetched.sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0));
+      const trimmed = fetched.slice(0, 150);
+
+      if (!department || department === 'all') {
+        memoryCache.logs = trimmed;
+      } else {
+        const cleanDept = String(department).trim().toLowerCase();
+        const others = (memoryCache.logs || []).filter(
+          l => String(l.department || '').toLowerCase() !== cleanDept
+        );
+        memoryCache.logs = [...others, ...trimmed];
+      }
       persistLocalState(memoryCache);
-      list = fetched;
-    } catch (e) {}
+      list = trimmed;
+    } catch (err) {
+      if (isPermissionError(err)) throw formatCloudError(err);
+    }
 
     if (department && department !== 'all') {
       list = list.filter(l => String(l.department || '').toLowerCase() === String(department).toLowerCase());
@@ -388,34 +621,50 @@ export const CloudSync = {
   saveLog: async (log) => {
     const logId = log.id || `LOG_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const fullLog = { ...log, id: logId };
+
+    try {
+      await setDoc(doc(db, 'logs', logId), fullLog, { merge: true });
+    } catch (err) {
+      if (isPermissionError(err)) throw formatCloudError(err);
+    }
+
     memoryCache.logs = memoryCache.logs || [];
     memoryCache.logs.unshift(fullLog);
     if (memoryCache.logs.length > 200) memoryCache.logs.pop();
     persistLocalState(memoryCache);
-
-    try {
-      await setDoc(doc(db, 'logs', logId), fullLog, { merge: true });
-    } catch (e) {
-      console.warn('Firestore saveLog error:', e.message);
-    }
     return fullLog;
   },
 
   // 5. REGISTERED TEACHERS
   getTeachers: async (department = null) => {
-    initRealtimeListeners();
     let list = memoryCache.teachers || [];
 
     try {
-      const snapshot = await getDocs(collection(db, 'teachers'));
+      let qRef = collection(db, 'teachers');
+      if (department && department !== 'all') {
+        const cleanDept = String(department).trim().toLowerCase();
+        qRef = query(collection(db, 'teachers'), where('department', '==', cleanDept));
+      }
+      const snapshot = await getDocs(qRef);
       const fetched = [];
       snapshot.forEach(docSnap => {
         if (docSnap.exists()) fetched.push({ id: docSnap.id, ...docSnap.data() });
       });
-      memoryCache.teachers = fetched;
+
+      if (!department || department === 'all') {
+        memoryCache.teachers = fetched;
+      } else {
+        const cleanDept = String(department).trim().toLowerCase();
+        const others = (memoryCache.teachers || []).filter(
+          t => String(t.department || '').toLowerCase() !== cleanDept
+        );
+        memoryCache.teachers = [...others, ...fetched];
+      }
       persistLocalState(memoryCache);
       list = fetched;
-    } catch (e) {}
+    } catch (err) {
+      if (isPermissionError(err)) throw formatCloudError(err);
+    }
 
     if (department && department !== 'all') {
       list = list.filter(t => String(t.department || '').toLowerCase() === String(department).toLowerCase());
@@ -428,6 +677,12 @@ export const CloudSync = {
     const teacherId = teacher.id || `T_${String(teacher.department || 'entc').toLowerCase()}_${Date.now()}`;
     const cleanTeacher = { ...teacher, id: teacherId };
 
+    try {
+      await setDoc(doc(db, 'teachers', teacherId), cleanTeacher, { merge: true });
+    } catch (err) {
+      throw formatCloudError(err, 'Failed to save faculty profile.');
+    }
+
     const idx = (memoryCache.teachers || []).findIndex(t => t.id === teacherId);
     if (idx >= 0) {
       memoryCache.teachers[idx] = { ...memoryCache.teachers[idx], ...cleanTeacher };
@@ -436,37 +691,17 @@ export const CloudSync = {
       memoryCache.teachers.push(cleanTeacher);
     }
     persistLocalState(memoryCache);
-
-    try {
-      await setDoc(doc(db, 'teachers', teacherId), cleanTeacher, { merge: true });
-    } catch (e) {
-      console.warn('Firestore saveTeacher error:', e.message);
-    }
     return cleanTeacher;
   },
 
   deleteTeacher: async (teacherId) => {
-    memoryCache.teachers = (memoryCache.teachers || []).filter(t => t.id !== teacherId);
-    persistLocalState(memoryCache);
-
     try {
       await deleteDoc(doc(db, 'teachers', teacherId));
-    } catch (e) {
-      console.warn('Firestore deleteTeacher error:', e.message);
+    } catch (err) {
+      throw formatCloudError(err, 'Failed to remove faculty member.');
     }
-  },
 
-  resetTeacherPassword: async (teacherId, newPassword = 'password123') => {
-    memoryCache.teachers = (memoryCache.teachers || []).map(t => {
-      if (t.id === teacherId) return { ...t, password: newPassword };
-      return t;
-    });
+    memoryCache.teachers = (memoryCache.teachers || []).filter(t => t.id !== teacherId);
     persistLocalState(memoryCache);
-
-    try {
-      await setDoc(doc(db, 'teachers', teacherId), { password: newPassword }, { merge: true });
-    } catch (e) {
-      console.warn('Firestore resetTeacherPassword error:', e.message);
-    }
   }
 };

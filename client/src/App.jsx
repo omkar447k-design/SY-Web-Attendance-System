@@ -175,7 +175,7 @@ export function App() {
           {(!role || !user) && <Login onLoginSuccess={handleLoginSuccess} />}
 
           {role === 'student' && user && (
-            <StudentPortal student={user} device={device} />
+            <StudentPortal student={user} device={device} onSessionExpired={handleLogout} />
           )}
 
           {role === 'teacher' && user && (

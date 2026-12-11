@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { Shield, Users, Settings, AlertTriangle, Download, RefreshCw, UserPlus, Unlock, Search, BookOpen, Key, Building2, ImageIcon, Bell, CheckCircle2, Smartphone, ShieldCheck, KeyRound, Clock, UserCheck, Trash2, Play, PlusCircle, FileSpreadsheet, ChevronDown, ChevronUp } from 'lucide-react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { Shield, Users, Settings, AlertTriangle, Download, RefreshCw, UserPlus, Unlock, Search, BookOpen, Key, Building2, Bell, Smartphone, UserCheck, Trash2, Play, FileSpreadsheet, ChevronDown, ChevronUp, AlertCircle } from 'lucide-react';
 import { api } from '../services/api';
 import { exportLectureExcelFile } from '../services/excelExport';
 
@@ -19,12 +19,12 @@ export function AdminPortal({ hodProfile, onLaunchLectureAsHod }) {
   const [stats, setStats] = useState(null);
   const [students, setStudents] = useState([]);
   const [teachers, setTeachers] = useState([]);
-  const [settings, setSettings] = useState({});
   const [loginLogs, setLoginLogs] = useState([]);
   const [conductedLectures, setConductedLectures] = useState([]);
   const [expandedLectureId, setExpandedLectureId] = useState(null);
   const [searchQuery, setSearchQuery] = useState('');
-  
+  const [syncError, setSyncError] = useState('');
+
   const currentDept = hodProfile?.department || 'entc';
   const currentHodName = hodProfile?.name || 'Department Head';
   const [divisionFilter, setDivisionFilter] = useState('SY-A');
@@ -48,14 +48,23 @@ export function AdminPortal({ hodProfile, onLaunchLectureAsHod }) {
   const [newDivision, setNewDivision] = useState('SY-A');
   const [newBatch, setNewBatch] = useState('B1');
 
-  // Password Change state
+  // HOD Password Change state
   const [currentPass, setCurrentPass] = useState('');
   const [newPass, setNewPass] = useState('');
+  const [confirmNewPass, setConfirmNewPass] = useState('');
   const [passMsg, setPassMsg] = useState('');
   const [passError, setPassError] = useState('');
 
-  const loadData = async () => {
+  // Master Gatekeeper Code Change state
+  const [currentGateCode, setCurrentGateCode] = useState('');
+  const [newGateCode, setNewGateCode] = useState('');
+  const [confirmGateCode, setConfirmGateCode] = useState('');
+  const [gateMsg, setGateMsg] = useState('');
+  const [gateError, setGateError] = useState('');
+
+  const loadData = useCallback(async () => {
     try {
+      setSyncError('');
       const [statsRes, studRes, teachRes, logsRes, lectRes] = await Promise.all([
         api.getAdminStats(currentDept),
         api.getStudents({ department: currentDept, division: divisionFilter }),
@@ -73,18 +82,19 @@ export function AdminPortal({ hodProfile, onLaunchLectureAsHod }) {
       if (logsRes.success) setLoginLogs(logsRes.data || []);
       if (lectRes.success) setConductedLectures(lectRes.data || []);
     } catch (err) {
-      console.warn('Admin portal data refresh:', err.message);
+      setSyncError(err.message || 'Database sync connection error.');
     } finally {
       setLoading(false);
     }
-  };
+  }, [divisionFilter, currentDept]);
 
   useEffect(() => {
     setLoading(true);
     loadData();
-    const interval = setInterval(loadData, 3000);
+    // Refresh gently every 15s to preserve Firestore Spark quota; Fast Sync button available for instant pulls
+    const interval = setInterval(loadData, 15000);
     return () => clearInterval(interval);
-  }, [divisionFilter, currentDept]);
+  }, [loadData]);
 
   const handleDeleteStudent = async (studentId, studentName, rollNo) => {
     if (!window.confirm(`⚠️ EXPEL STUDENT: Are you sure you want to permanently remove Roll No. ${rollNo} (${studentName}) from the database?`)) {
@@ -127,23 +137,6 @@ export function AdminPortal({ hodProfile, onLaunchLectureAsHod }) {
       }
     } catch (err) {
       alert(err.message || 'Failed to reset device');
-    }
-  };
-
-  const handleResetTeacherPassword = async (teacherId, teacherName) => {
-    const newPass = window.prompt(`Reset password for professor ${teacherName}:`, 'password123');
-    if (!newPass || newPass.trim().length < 4) {
-      if (newPass !== null) alert('Password must be at least 4 characters');
-      return;
-    }
-    try {
-      const res = await api.resetTeacherPassword(teacherId, newPass.trim());
-      if (res.success) {
-        alert(res.message);
-        loadData();
-      }
-    } catch (err) {
-      alert(err.message || 'Failed to reset teacher password');
     }
   };
 
@@ -203,15 +196,38 @@ export function AdminPortal({ hodProfile, onLaunchLectureAsHod }) {
       const res = await api.changeHodPassword({
         department: currentDept,
         currentPassword: currentPass,
-        newPassword: newPass
+        newPassword: newPass,
+        confirmPassword: confirmNewPass
       });
       if (res.success) {
         setPassMsg(res.message || '✅ HOD password updated successfully!');
         setCurrentPass('');
         setNewPass('');
+        setConfirmNewPass('');
       }
     } catch (err) {
       setPassError(err.message || 'Failed to change password');
+    }
+  };
+
+  const handleChangeGatekeeperCode = async (e) => {
+    e.preventDefault();
+    setGateMsg('');
+    setGateError('');
+    try {
+      const res = await api.changeGatekeeperCode({
+        currentCode: currentGateCode,
+        newCode: newGateCode,
+        confirmCode: confirmGateCode
+      });
+      if (res.success) {
+        setGateMsg(res.message || '✅ Gatekeeper code updated successfully!');
+        setCurrentGateCode('');
+        setNewGateCode('');
+        setConfirmGateCode('');
+      }
+    } catch (err) {
+      setGateError(err.message || 'Failed to update Gatekeeper code');
     }
   };
 
@@ -334,7 +350,6 @@ export function AdminPortal({ hodProfile, onLaunchLectureAsHod }) {
             onClick={async () => {
               setLoading(true);
               try {
-                await api.getAdminStats(currentDept);
                 await loadData();
               } finally {
                 setLoading(false);
@@ -348,6 +363,13 @@ export function AdminPortal({ hodProfile, onLaunchLectureAsHod }) {
           </button>
         </div>
       </div>
+
+      {syncError && (
+        <div className="p-3.5 bg-amber-50 border border-amber-300 text-amber-900 text-xs font-semibold flex items-start space-x-2">
+          <AlertCircle className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" />
+          <span>{syncError}</span>
+        </div>
+      )}
 
       {/* Navigation Tabs */}
       <div className="border-b border-slate-200 pb-2 overflow-x-auto scrollbar-none -mx-4 px-4 sm:mx-0 sm:px-0">
@@ -494,7 +516,7 @@ export function AdminPortal({ hodProfile, onLaunchLectureAsHod }) {
                                 {attendees.map((att, aIdx) => (
                                   <tr key={aIdx} className="hover:bg-slate-50">
                                     <td className="py-1.5 px-2 font-bold text-slate-900">#{att.rollNo}</td>
-                                    <td className="py-1.5 px-2 font-medium text-slate-800">{att.studentName}</td>
+                                    <td className="py-1.5 px-2 font-medium text-slate-800">{att.studentName || att.name}</td>
                                     <td className="py-1.5 px-2 font-mono text-[11px] text-slate-500">{att.prn}</td>
                                     <td className="py-1.5 px-2 font-bold text-emerald-700">PRESENT</td>
                                     <td className="py-1.5 px-2 text-slate-400">
@@ -835,7 +857,7 @@ export function AdminPortal({ hodProfile, onLaunchLectureAsHod }) {
             <div className="bg-white border border-slate-200 p-4 sm:p-5 shadow-sm">
               <span className="text-xs font-semibold text-slate-500 uppercase truncate block">Faculty Count</span>
               <div className="text-2xl sm:text-3xl font-extrabold text-slate-900 mt-1">{teachers.length}</div>
-              <p className="text-xs text-slate-400 mt-0.5 font-medium truncate">Password protected</p>
+              <p className="text-xs text-slate-400 mt-0.5 font-medium truncate">Active faculty profiles</p>
             </div>
 
             <div className="bg-white border border-slate-200 p-4 sm:p-5 shadow-sm">
@@ -903,63 +925,154 @@ export function AdminPortal({ hodProfile, onLaunchLectureAsHod }) {
 
       {/* TAB 7: SECURITY & PASSWORD */}
       {activeTab === 'settings' && (
-        <div className="bg-white border border-slate-200 p-5 sm:p-6 shadow-sm max-w-lg">
-          <h3 className="text-base font-bold text-slate-900 mb-1 flex items-center space-x-2">
-            <Key className="w-4 h-4 text-sky-600" />
-            <span>Change HOD Private Password</span>
-          </h3>
-          <p className="text-xs text-slate-500 mb-4">
-            Update master password for {currentHodName} ({currentDeptObj?.name}).
-          </p>
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          {/* Card 1: Change HOD Private Password */}
+          <div className="bg-white border border-slate-200 p-5 sm:p-6 shadow-sm">
+            <h3 className="text-base font-bold text-slate-900 mb-1 flex items-center space-x-2">
+              <Key className="w-4 h-4 text-sky-600" />
+              <span>Change HOD Private Password</span>
+            </h3>
+            <p className="text-xs text-slate-500 mb-4">
+              Update encrypted password for {currentHodName} ({currentDeptObj?.name}). Protected by PBKDF2-SHA256 & rate limiting.
+            </p>
 
-          {passMsg && (
-            <div className="mb-4 p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold">
-              {passMsg}
-            </div>
-          )}
+            {passMsg && (
+              <div className="mb-4 p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold">
+                {passMsg}
+              </div>
+            )}
 
-          {passError && (
-            <div className="mb-4 p-3 bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
-              ⚠️ {passError}
-            </div>
-          )}
+            {passError && (
+              <div className="mb-4 p-3 bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
+                ⚠️ {passError}
+              </div>
+            )}
 
-          <form onSubmit={handleChangePassword} className="space-y-4">
-            <div>
-              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
-                Current Password
-              </label>
-              <input
-                type="password"
-                value={currentPass}
-                onChange={(e) => setCurrentPass(e.target.value)}
-                placeholder="Enter current password"
-                className="w-full bg-white border border-slate-300 px-3.5 py-2.5 text-base sm:text-sm text-slate-900 font-semibold focus:border-slate-800 outline-none min-h-[44px]"
-                required
-              />
-            </div>
+            <form onSubmit={handleChangePassword} className="space-y-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                  Current Password
+                </label>
+                <input
+                  type="password"
+                  value={currentPass}
+                  onChange={(e) => setCurrentPass(e.target.value)}
+                  placeholder="Enter current HOD password"
+                  className="w-full bg-white border border-slate-300 px-3.5 py-2.5 text-base sm:text-sm text-slate-900 font-semibold focus:border-slate-800 outline-none min-h-[44px]"
+                  required
+                />
+              </div>
 
-            <div>
-              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
-                New Secret Password
-              </label>
-              <input
-                type="password"
-                value={newPass}
-                onChange={(e) => setNewPass(e.target.value)}
-                placeholder="Min. 6 characters"
-                className="w-full bg-white border border-slate-300 px-3.5 py-2.5 text-base sm:text-sm text-slate-900 font-semibold focus:border-slate-800 outline-none min-h-[44px]"
-                required
-              />
-            </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                  New Secret Password
+                </label>
+                <input
+                  type="password"
+                  value={newPass}
+                  onChange={(e) => setNewPass(e.target.value)}
+                  placeholder="Min. 6 characters (no spaces)"
+                  className="w-full bg-white border border-slate-300 px-3.5 py-2.5 text-base sm:text-sm text-slate-900 font-semibold focus:border-slate-800 outline-none min-h-[44px]"
+                  required
+                />
+              </div>
 
-            <button
-              type="submit"
-              className="w-full py-3 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs sm:text-sm uppercase tracking-wider transition active:scale-[0.98] min-h-[44px] touch-target"
-            >
-              Update HOD Password
-            </button>
-          </form>
+              <div>
+                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                  Confirm New Password
+                </label>
+                <input
+                  type="password"
+                  value={confirmNewPass}
+                  onChange={(e) => setConfirmNewPass(e.target.value)}
+                  placeholder="Re-type new password"
+                  className="w-full bg-white border border-slate-300 px-3.5 py-2.5 text-base sm:text-sm text-slate-900 font-semibold focus:border-slate-800 outline-none min-h-[44px]"
+                  required
+                />
+              </div>
+
+              <button
+                type="submit"
+                className="w-full py-3 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs sm:text-sm uppercase tracking-wider transition active:scale-[0.98] min-h-[44px] touch-target"
+              >
+                Update HOD Password
+              </button>
+            </form>
+          </div>
+
+          {/* Card 2: Change Master Gatekeeper Code */}
+          <div className="bg-white border border-slate-200 p-5 sm:p-6 shadow-sm">
+            <h3 className="text-base font-bold text-slate-900 mb-1 flex items-center space-x-2">
+              <Shield className="w-4 h-4 text-sky-600" />
+              <span>Rotate College Gatekeeper Code</span>
+            </h3>
+            <p className="text-xs text-slate-500 mb-4">
+              Change the shared access code required to unlock the Faculty &amp; HOD Administration modal.
+            </p>
+
+            {gateMsg && (
+              <div className="mb-4 p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold">
+                {gateMsg}
+              </div>
+            )}
+
+            {gateError && (
+              <div className="mb-4 p-3 bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
+                ⚠️ {gateError}
+              </div>
+            )}
+
+            <form onSubmit={handleChangeGatekeeperCode} className="space-y-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                  Current Gatekeeper Code
+                </label>
+                <input
+                  type="password"
+                  value={currentGateCode}
+                  onChange={(e) => setCurrentGateCode(e.target.value)}
+                  placeholder="Enter current gatekeeper code"
+                  className="w-full bg-white border border-slate-300 px-3.5 py-2.5 text-base sm:text-sm text-slate-900 font-semibold focus:border-slate-800 outline-none min-h-[44px]"
+                  required
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                  New Gatekeeper Code
+                </label>
+                <input
+                  type="password"
+                  value={newGateCode}
+                  onChange={(e) => setNewGateCode(e.target.value)}
+                  placeholder="Min. 6 characters (no spaces)"
+                  className="w-full bg-white border border-slate-300 px-3.5 py-2.5 text-base sm:text-sm text-slate-900 font-semibold focus:border-slate-800 outline-none min-h-[44px]"
+                  required
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                  Confirm New Gatekeeper Code
+                </label>
+                <input
+                  type="password"
+                  value={confirmGateCode}
+                  onChange={(e) => setConfirmGateCode(e.target.value)}
+                  placeholder="Re-type new gatekeeper code"
+                  className="w-full bg-white border border-slate-300 px-3.5 py-2.5 text-base sm:text-sm text-slate-900 font-semibold focus:border-slate-800 outline-none min-h-[44px]"
+                  required
+                />
+              </div>
+
+              <button
+                type="submit"
+                className="w-full py-3 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs sm:text-sm uppercase tracking-wider transition active:scale-[0.98] min-h-[44px] touch-target"
+              >
+                Update Gatekeeper Code
+              </button>
+            </form>
+          </div>
         </div>
       )}
 

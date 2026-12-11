@@ -165,8 +165,46 @@ export async function promptCompulsoryDeviceAuth(studentName = 'Student') {
     try {
       const isAvailable = await window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
       if (isAvailable) {
+        const CRED_STORAGE_KEY = 'sy_webauthn_cred_id';
+        const storedCredBase64 = (() => {
+          try {
+            return localStorage.getItem(CRED_STORAGE_KEY);
+          } catch (e) {
+            return null;
+          }
+        })();
+
         const challenge = new Uint8Array(32);
         window.crypto.getRandomValues(challenge);
+
+        // Reuse existing credential assertion instead of creating duplicate passkeys daily
+        if (storedCredBase64 && navigator.credentials?.get) {
+          try {
+            const rawBin = atob(storedCredBase64.replace(/-/g, '+').replace(/_/g, '/'));
+            const credIdBytes = new Uint8Array(rawBin.length);
+            for (let i = 0; i < rawBin.length; i++) credIdBytes[i] = rawBin.charCodeAt(i);
+
+            const assertion = await navigator.credentials.get({
+              publicKey: {
+                challenge,
+                rpId: window.location.hostname || 'localhost',
+                allowCredentials: [{ id: credIdBytes, type: 'public-key', transports: ['internal'] }],
+                userVerification: 'required',
+                timeout: 45000
+              }
+            });
+            if (assertion) {
+              return {
+                success: true,
+                method: device.biometricName,
+                credentialId: assertion.id,
+                verifiedAt: new Date().toISOString()
+              };
+            }
+          } catch (assertErr) {
+            // Fall through cleanly if assertion unavailable
+          }
+        }
 
         const userId = new Uint8Array(16);
         window.crypto.getRandomValues(userId);
@@ -183,8 +221,8 @@ export async function promptCompulsoryDeviceAuth(studentName = 'Student') {
             displayName: studentName
           },
           pubKeyCredParams: [
-            { alg: -7, type: 'public-key' },  // ES256 (Apple Face ID / Android Biometrics)
-            { alg: -257, type: 'public-key' } // RS256
+            { alg: -7, type: 'public-key' },
+            { alg: -257, type: 'public-key' }
           ],
           authenticatorSelection: {
             authenticatorAttachment: 'platform',
@@ -197,6 +235,12 @@ export async function promptCompulsoryDeviceAuth(studentName = 'Student') {
         const credential = await navigator.credentials.create({
           publicKey: publicKeyCredentialCreationOptions
         });
+
+        if (credential?.id) {
+          try {
+            localStorage.setItem(CRED_STORAGE_KEY, credential.id);
+          } catch (e) {}
+        }
 
         return {
           success: true,

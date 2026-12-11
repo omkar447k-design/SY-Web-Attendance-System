@@ -2,10 +2,9 @@ import React, { useState, useEffect, useRef } from 'react';
 import {
   GraduationCap, Users, Shield, ArrowRight, Smartphone, Lock, X,
   Building2, Camera, CheckCircle2, Sparkles, User, BookOpen, CheckSquare,
-  Square, KeyRound, AlertTriangle, ShieldCheck, Hash, Key, ScanFace,
+  Square, KeyRound, AlertTriangle, ShieldCheck, Hash, ScanFace,
   UserCheck, UserPlus, LogIn, RefreshCw
 } from 'lucide-react';
-import { createWorker } from 'tesseract.js';
 import confetti from 'canvas-confetti';
 import { api } from '../services/api';
 import { getDeviceIdentity, getDeviceType, promptCompulsoryDeviceAuth } from '../services/fingerprint';
@@ -134,7 +133,7 @@ function parseIdCardDetails(rawText) {
   return {
     name: detectedName,
     prn: detectedPrn,
-    departmentId: detectedDeptId || 'entc'
+    departmentId: detectedDeptId || null
   };
 }
 
@@ -196,6 +195,7 @@ export function Login({ onLoginSuccess }) {
 
   const [isNameLocked, setIsNameLocked] = useState(false);
   const [isPrnLocked, setIsPrnLocked] = useState(false);
+  const [isDeptLocked, setIsDeptLocked] = useState(false);
 
   const [idCardPreview, setIdCardPreview] = useState(null);
   const [ocrScanning, setOcrScanning] = useState(false);
@@ -208,7 +208,11 @@ export function Login({ onLoginSuccess }) {
   const [showAdminModal, setShowAdminModal] = useState(false);
   const [modalMode, setModalMode] = useState('select');
   const [gatekeeperStage, setGatekeeperStage] = useState(1);
+  const [gatekeeperConfigured, setGatekeeperConfigured] = useState(null);
   const [gatekeeperCode, setGatekeeperCode] = useState('');
+  const [gatekeeperNewCode, setGatekeeperNewCode] = useState('');
+  const [gatekeeperConfirmCode, setGatekeeperConfirmCode] = useState('');
+  const [lockoutSeconds, setLockoutSeconds] = useState(0);
   const [hodDeptList, setHodDeptList] = useState([]);
   
   // --- FACULTY STATE ---
@@ -250,11 +254,52 @@ export function Login({ onLoginSuccess }) {
     } catch (e) {}
   };
 
+  const openAdminModal = async () => {
+    setShowAdminModal(true);
+    setGatekeeperStage(1);
+    setModalMode('select');
+    setAdminError('');
+    setGatekeeperCode('');
+    setGatekeeperNewCode('');
+    setGatekeeperConfirmCode('');
+    setHodPassword('');
+    setHodNewPassword('');
+    setHodConfirmPassword('');
+    setGatekeeperConfigured(null);
+
+    try {
+      const status = await api.getGatekeeperStatus();
+      setGatekeeperConfigured(Boolean(status.isConfigured));
+    } catch (err) {
+      setGatekeeperConfigured(true);
+      setAdminError(err.message || 'Unable to connect to security configuration.');
+    }
+  };
+
+  const closeAdminModal = () => {
+    setShowAdminModal(false);
+    setGatekeeperCode('');
+    setGatekeeperNewCode('');
+    setGatekeeperConfirmCode('');
+    setHodPassword('');
+    setHodNewPassword('');
+    setHodConfirmPassword('');
+    setAdminError('');
+  };
+
   useEffect(() => {
     if (window.location.hash === '#admin' || window.location.pathname === '/admin') {
-      setShowAdminModal(true);
+      openAdminModal();
     }
   }, []);
+
+  useEffect(() => {
+    if (lockoutSeconds <= 0) return;
+    const timer = setInterval(() => {
+      setLockoutSeconds(prev => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [lockoutSeconds]);
 
   useEffect(() => {
     if (modalMode === 'teacher') {
@@ -302,10 +347,11 @@ export function Login({ onLoginSuccess }) {
       setIdCardPreview(compressedDataUrl);
 
       setOcrProgress(35);
-      setOcrStatusText('Scanning Name, PRN & Branch code...');
+      setOcrStatusText('Loading OCR engine & scanning ID...');
 
+      const { createWorker } = await import('tesseract.js');
       const worker = await createWorker('eng');
-      
+
       setOcrProgress(70);
       setOcrStatusText('Matching PRN branch code & student details...');
 
@@ -333,20 +379,26 @@ export function Login({ onLoginSuccess }) {
         setIsPrnLocked(false);
       }
 
-      const finalDept = detectedDept || 'entc';
-      setRegDepartment(finalDept);
-      const deptObj = DEPARTMENTS.find(d => d.id === finalDept);
-      extractedItems.push(`Dept: ${deptObj?.name || finalDept.toUpperCase()}`);
+      if (detectedDept) {
+        setRegDepartment(detectedDept);
+        setIsDeptLocked(true);
+        const deptObj = DEPARTMENTS.find(d => d.id === detectedDept);
+        extractedItems.push(`Dept: ${deptObj?.name || detectedDept.toUpperCase()}`);
+      } else {
+        setRegDepartment('entc');
+        setIsDeptLocked(false);
+      }
 
       if (extractedItems.length > 0) {
         setOcrSuccessMsg(`🔒 Verified from Physical ID: ${extractedItems.join(' • ')}`);
       } else {
-        setOcrSuccessMsg('📷 ID photo attached. Please fill manual roll number.');
+        setOcrSuccessMsg('📷 ID photo attached. Please select Department & fill details.');
       }
     } catch (err) {
       console.error('OCR Error:', err);
       setRegDepartment('entc');
-      setOcrSuccessMsg('📷 ID photo attached. Please fill manual roll number.');
+      setIsDeptLocked(false);
+      setOcrSuccessMsg('📷 ID photo attached. Please select Department & fill details.');
     } finally {
       setOcrScanning(false);
     }
@@ -360,6 +412,7 @@ export function Login({ onLoginSuccess }) {
     setRegDepartment('');
     setIsNameLocked(false);
     setIsPrnLocked(false);
+    setIsDeptLocked(false);
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
@@ -387,7 +440,7 @@ export function Login({ onLoginSuccess }) {
 
     try {
       // 1. Biometric / Passcode Verification on Mobile
-      await promptCompulsoryDeviceAuth(`Roll_${loginRollNo}`);
+      const authResult = await promptCompulsoryDeviceAuth(`Roll_${loginRollNo}`);
 
       // 2. Capture Device Identity (SAME DEVICE CHECK)
       const { deviceId, fingerprint, deviceName, biometricName } = await getDeviceIdentity();
@@ -397,7 +450,8 @@ export function Login({ onLoginSuccess }) {
         department: loginDept,
         division: loginDivision,
         rollNo: Number(loginRollNo),
-        deviceId
+        deviceId,
+        credentialId: authResult?.credentialId
       });
 
       if (res.success) {
@@ -444,7 +498,7 @@ export function Login({ onLoginSuccess }) {
 
     try {
       // 1. Biometric / Passcode Verification on Mobile
-      await promptCompulsoryDeviceAuth(regName.trim());
+      const authResult = await promptCompulsoryDeviceAuth(regName.trim());
 
       // 2. Hardware Device Identity (FingerprintJS v4 + Hardware Canvas/WebGL Engine)
       const { deviceId, fingerprint, deviceName, biometricName } = await getDeviceIdentity();
@@ -460,7 +514,8 @@ export function Login({ onLoginSuccess }) {
         deviceId,
         fingerprint,
         deviceName,
-        biometricMethod: biometricName
+        biometricMethod: biometricName,
+        credentialId: authResult?.credentialId
       });
 
       if (res.success) {
@@ -540,13 +595,30 @@ export function Login({ onLoginSuccess }) {
     }
   };
 
-  const handleGatekeeperSubmit = async (e) => {
+  const extractLockoutTimer = (err) => {
+    if (err?.retryAfterSeconds) {
+      setLockoutSeconds(err.retryAfterSeconds);
+      return;
+    }
+    const match = String(err?.message || '').match(/(\d+)\s*s/);
+    if (match && /locked|wait/i.test(err?.message || '')) {
+      setLockoutSeconds(Number(match[1]));
+    }
+  };
+
+  const handleGatekeeperSetup = async (e) => {
     e.preventDefault();
     setAdminError('');
     setLoading(true);
     try {
-      const res = await api.verifyGatekeeper(gatekeeperCode);
+      const res = await api.setupGatekeeperCode({
+        code: gatekeeperNewCode,
+        confirmCode: gatekeeperConfirmCode
+      });
       if (res.success) {
+        setGatekeeperConfigured(true);
+        setGatekeeperNewCode('');
+        setGatekeeperConfirmCode('');
         setHodDeptList(res.departments || []);
         const defaultDept = res.departments?.[0]?.id || 'entc';
         setGatekeeperStage(2);
@@ -554,6 +626,30 @@ export function Login({ onLoginSuccess }) {
         updateSelectedHodDepartment(defaultDept, res.departments || []);
       }
     } catch (err) {
+      extractLockoutTimer(err);
+      setAdminError(err.message || 'Failed to configure Gatekeeper access code.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleGatekeeperSubmit = async (e) => {
+    e.preventDefault();
+    setAdminError('');
+    setLoading(true);
+    try {
+      const res = await api.verifyGatekeeper(gatekeeperCode);
+      if (res.success) {
+        setGatekeeperCode('');
+        setLockoutSeconds(0);
+        setHodDeptList(res.departments || []);
+        const defaultDept = res.departments?.[0]?.id || 'entc';
+        setGatekeeperStage(2);
+        setModalMode('select');
+        updateSelectedHodDepartment(defaultDept, res.departments || []);
+      }
+    } catch (err) {
+      extractLockoutTimer(err);
       setAdminError(err.message || 'Invalid College Access Code');
     } finally {
       setLoading(false);
@@ -566,10 +662,10 @@ export function Login({ onLoginSuccess }) {
 
     if (hodIsFirstTime) {
       if (!hodName.trim() || hodName.trim().length < 3) {
-        return setAdminError('Please enter your Full Name as HOD');
+        return setAdminError('Please enter your Full Name as HOD (min. 3 characters)');
       }
-      if (!hodNewPassword || hodNewPassword.length < 4) {
-        return setAdminError('Please create a password with at least 4 characters');
+      if (!hodNewPassword || hodNewPassword.trim().length < 6) {
+        return setAdminError('Please create a password with at least 6 characters (no spaces)');
       }
       if (hodNewPassword !== hodConfirmPassword) {
         return setAdminError('Passwords do not match');
@@ -585,12 +681,14 @@ export function Login({ onLoginSuccess }) {
         hodName: hodName.trim(),
         password: hodPassword,
         newPassword: hodNewPassword,
+        confirmPassword: hodConfirmPassword,
         isFirstTimeSetup: hodIsFirstTime
       });
 
       if (res.success) {
         const finalName = res.hodName || hodName.trim() || 'Department Head';
-        setShowAdminModal(false);
+        setLockoutSeconds(0);
+        closeAdminModal();
         onLoginSuccess('admin', {
           name: finalName,
           department: selectedHodDept,
@@ -598,6 +696,7 @@ export function Login({ onLoginSuccess }) {
         });
       }
     } catch (err) {
+      extractLockoutTimer(err);
       setAdminError(err.message || 'HOD Authentication Failed. Please verify your password.');
     } finally {
       setLoading(false);
@@ -923,28 +1022,41 @@ export function Login({ onLoginSuccess }) {
                       <Building2 className="w-3.5 h-3.5 text-sky-600 flex-shrink-0" />
                       <span>2. Department <span className="text-rose-600 font-bold">*FROM ID CARD</span></span>
                     </span>
-                    {regDepartment ? (
+                    {isDeptLocked && regDepartment ? (
                       <span className="text-[10px] text-slate-700 bg-slate-100 px-2 py-0.5 border border-slate-200 font-bold flex items-center space-x-1 flex-shrink-0">
                         <Lock className="w-2.5 h-2.5" />
                         <span>Locked</span>
                       </span>
                     ) : (
-                      <span className="text-[10px] text-slate-400 font-medium">Auto-Extracted</span>
+                      <span className="text-[10px] text-slate-400 font-medium">
+                        {idCardPreview ? 'Verify / Select' : 'Auto-Extracted'}
+                      </span>
                     )}
                   </label>
 
-                  <div className={`w-full border px-3.5 py-2.5 text-xs sm:text-sm font-semibold flex items-center justify-between transition min-h-[44px] ${
-                    regDepartment
-                      ? 'bg-slate-100 border-slate-300 text-slate-900 cursor-not-allowed'
-                      : 'bg-slate-50 border-dashed border-slate-300 text-slate-400'
-                  }`}>
-                    <span className="truncate pr-2">
-                      {regDepartment
-                        ? matchedRegDeptObj?.name || regDepartment.toUpperCase()
-                        : '📸 Upload ID Card to auto-detect'}
-                    </span>
-                    <Lock className={`w-4 h-4 flex-shrink-0 ${regDepartment ? 'text-slate-600' : 'text-slate-400'}`} />
-                  </div>
+                  {isDeptLocked && regDepartment ? (
+                    <div className="w-full border px-3.5 py-2.5 text-xs sm:text-sm font-semibold flex items-center justify-between bg-slate-100 border-slate-300 text-slate-900 cursor-not-allowed min-h-[44px]">
+                      <span className="truncate pr-2">
+                        {matchedRegDeptObj?.name || regDepartment.toUpperCase()}
+                      </span>
+                      <Lock className="w-4 h-4 flex-shrink-0 text-slate-600" />
+                    </div>
+                  ) : (
+                    <select
+                      value={regDepartment}
+                      onChange={(e) => setRegDepartment(e.target.value)}
+                      disabled={!idCardPreview}
+                      className="w-full bg-white border border-slate-300 px-3 py-2.5 text-xs sm:text-sm font-bold text-slate-900 outline-none focus:border-slate-800 min-h-[44px] disabled:bg-slate-50 disabled:text-slate-400"
+                      required
+                    >
+                      {!idCardPreview && <option value="">📸 Upload ID Card to detect</option>}
+                      {DEPARTMENTS.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </div>
 
                 {/* 3. DIVISION */}
@@ -1105,12 +1217,7 @@ export function Login({ onLoginSuccess }) {
         {/* Secure Access Link for Faculty & Department HOD */}
         <div className="text-center mt-5">
           <button
-            onClick={() => {
-              setShowAdminModal(true);
-              setGatekeeperStage(1);
-              setModalMode('select');
-              setAdminError('');
-            }}
+            onClick={openAdminModal}
             className="text-xs text-slate-500 hover:text-slate-900 font-semibold tracking-wider transition flex items-center justify-center space-x-1 mx-auto"
           >
             <Lock className="w-3.5 h-3.5 text-sky-600" />
@@ -1126,52 +1233,123 @@ export function Login({ onLoginSuccess }) {
           <div className="bg-white border border-slate-200 p-6 sm:p-8 max-w-md w-full max-h-[92vh] overflow-y-auto relative shadow-xl">
             
             <button
-              onClick={() => setShowAdminModal(false)}
+              onClick={closeAdminModal}
               className="absolute top-4 right-4 p-2 text-slate-400 hover:text-slate-800 transition"
             >
               <X className="w-5 h-5" />
             </button>
 
-            {/* STAGE 1: COLLEGE GATEKEEPER PASSCODE */}
+            {/* STAGE 1: COLLEGE GATEKEEPER PASSCODE (OR FIRST-TIME SETUP) */}
             {gatekeeperStage === 1 && (
-              <form onSubmit={handleGatekeeperSubmit} className="space-y-4">
-                <div className="text-center mb-6">
-                  <div className="w-12 h-12 bg-slate-100 border border-slate-200 mx-auto flex items-center justify-center mb-3">
-                    <Lock className="w-6 h-6 text-slate-800" />
+              <>
+                {gatekeeperConfigured === null ? (
+                  <div className="py-10 text-center space-y-3">
+                    <RefreshCw className="w-7 h-7 text-slate-500 animate-spin mx-auto" />
+                    <p className="text-xs font-semibold text-slate-600">Checking security status...</p>
                   </div>
-                  <h2 className="text-lg font-bold text-slate-900">College Administration</h2>
-                  <p className="text-xs text-slate-500 mt-1">Enter Master Gatekeeper Code to Proceed</p>
-                </div>
+                ) : gatekeeperConfigured === false ? (
+                  <form onSubmit={handleGatekeeperSetup} className="space-y-4">
+                    <div className="text-center mb-4">
+                      <div className="w-12 h-12 bg-sky-50 border border-sky-200 mx-auto flex items-center justify-center mb-3">
+                        <KeyRound className="w-6 h-6 text-sky-700" />
+                      </div>
+                      <h2 className="text-lg font-bold text-slate-900">First-Time Gatekeeper Setup</h2>
+                      <p className="text-xs text-slate-500 mt-1">
+                        Create your encrypted Master College Access Code (no passwords stored in frontend code).
+                      </p>
+                    </div>
 
-                {adminError && (
-                  <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
-                    {adminError}
-                  </div>
+                    {adminError && (
+                      <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
+                        {adminError}
+                      </div>
+                    )}
+
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                        Create Master Access Code
+                      </label>
+                      <input
+                        type="password"
+                        value={gatekeeperNewCode}
+                        onChange={(e) => setGatekeeperNewCode(e.target.value)}
+                        placeholder="Min. 6 characters (no spaces)"
+                        className="w-full bg-white border border-slate-300 px-3.5 py-2.5 text-sm font-bold text-slate-900 focus:border-slate-800 outline-none"
+                        autoFocus
+                        required
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                        Confirm Master Access Code
+                      </label>
+                      <input
+                        type="password"
+                        value={gatekeeperConfirmCode}
+                        onChange={(e) => setGatekeeperConfirmCode(e.target.value)}
+                        placeholder="Re-enter access code"
+                        className="w-full bg-white border border-slate-300 px-3.5 py-2.5 text-sm font-bold text-slate-900 focus:border-slate-800 outline-none"
+                        required
+                      />
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={loading || lockoutSeconds > 0}
+                      className="w-full py-3 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs uppercase tracking-wide transition disabled:opacity-40"
+                    >
+                      {loading ? 'Encrypting & Saving...' : 'Save Access Code & Unlock'}
+                    </button>
+                  </form>
+                ) : (
+                  <form onSubmit={handleGatekeeperSubmit} className="space-y-4">
+                    <div className="text-center mb-6">
+                      <div className="w-12 h-12 bg-slate-100 border border-slate-200 mx-auto flex items-center justify-center mb-3">
+                        <Lock className="w-6 h-6 text-slate-800" />
+                      </div>
+                      <h2 className="text-lg font-bold text-slate-900">College Administration</h2>
+                      <p className="text-xs text-slate-500 mt-1">Enter Master Gatekeeper Code to Proceed</p>
+                    </div>
+
+                    {lockoutSeconds > 0 && (
+                      <div className="p-3 bg-amber-50 border border-amber-300 text-amber-900 text-xs font-bold text-center">
+                        ⏳ Rate limit active — try again in {lockoutSeconds}s
+                      </div>
+                    )}
+
+                    {adminError && (
+                      <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
+                        {adminError}
+                      </div>
+                    )}
+
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                        College Access Code
+                      </label>
+                      <input
+                        type="password"
+                        value={gatekeeperCode}
+                        onChange={(e) => setGatekeeperCode(e.target.value)}
+                        placeholder="Enter Gatekeeper Code"
+                        className="w-full bg-white border border-slate-300 px-3.5 py-2.5 text-sm font-bold text-slate-900 focus:border-slate-800 outline-none"
+                        autoFocus
+                        disabled={lockoutSeconds > 0}
+                        required
+                      />
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={loading || !gatekeeperCode || lockoutSeconds > 0}
+                      className="w-full py-3 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs uppercase tracking-wide transition disabled:opacity-40"
+                    >
+                      {lockoutSeconds > 0 ? `Locked (${lockoutSeconds}s)` : loading ? 'Verifying...' : 'Unlock Portal Access'}
+                    </button>
+                  </form>
                 )}
-
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
-                    College Access Code
-                  </label>
-                  <input
-                    type="password"
-                    value={gatekeeperCode}
-                    onChange={(e) => setGatekeeperCode(e.target.value)}
-                    placeholder="Enter Gatekeeper Code"
-                    className="w-full bg-white border border-slate-300 px-3.5 py-2.5 text-sm font-bold text-slate-900 focus:border-slate-800 outline-none"
-                    autoFocus
-                    required
-                  />
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={loading || !gatekeeperCode}
-                  className="w-full py-3 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs uppercase tracking-wide transition disabled:opacity-40"
-                >
-                  {loading ? 'Verifying...' : 'Unlock Portal Access'}
-                </button>
-              </form>
+              </>
             )}
 
             {/* STAGE 2: ROLE SELECTION & LOGIN (HOD vs FACULTY) */}
@@ -1202,6 +1380,12 @@ export function Login({ onLoginSuccess }) {
                     👨‍🏫 Faculty Member
                   </button>
                 </div>
+
+                {lockoutSeconds > 0 && (
+                  <div className="mb-3 p-3 bg-amber-50 border border-amber-300 text-amber-900 text-xs font-bold text-center">
+                    ⏳ Too many failed attempts — locked for {lockoutSeconds}s
+                  </div>
+                )}
 
                 {adminError && (
                   <div className="mb-4 p-3 bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
@@ -1259,7 +1443,7 @@ export function Login({ onLoginSuccess }) {
                             type="password"
                             value={hodNewPassword}
                             onChange={(e) => setHodNewPassword(e.target.value)}
-                            placeholder="At least 4 characters"
+                            placeholder="At least 6 characters (no spaces)"
                             className="w-full bg-white border border-slate-300 px-3 py-2 text-xs font-bold text-slate-900 outline-none focus:border-slate-800"
                             required
                           />
@@ -1298,10 +1482,10 @@ export function Login({ onLoginSuccess }) {
 
                     <button
                       type="submit"
-                      disabled={loading}
-                      className="w-full py-3 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs uppercase tracking-wide transition"
+                      disabled={loading || lockoutSeconds > 0}
+                      className="w-full py-3 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs uppercase tracking-wide transition disabled:opacity-40"
                     >
-                      {loading ? 'Authenticating...' : hodIsFirstTime ? 'Create HOD Account & Enter' : 'Enter HOD Administration'}
+                      {lockoutSeconds > 0 ? `Locked (${lockoutSeconds}s)` : loading ? 'Authenticating...' : hodIsFirstTime ? 'Create HOD Account & Enter' : 'Enter HOD Administration'}
                     </button>
                   </form>
                 )}
